@@ -1,8 +1,14 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:rodzina_wykresy/rodzina_wykresy.dart' show staggered, AnimatedSplitBar, AnimatedNumber;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../analysis/checkups.dart';
 
 import '../analysis/stats.dart';
 import '../data/db.dart';
+import '../data/med_notify.dart';
 import '../data/models.dart';
 import '../parse/report_parser.dart';
 import '../parse/text_utils.dart';
@@ -17,7 +23,18 @@ class _SumData {
   final List<ParamSeries> series;
   final List<MedDocument> docs;
   final List<Measurement> meas;
-  _SumData(this.series, this.docs, this.meas);
+  final CheckupPrefs checkups;
+  _SumData(this.series, this.docs, this.meas, this.checkups);
+}
+
+Future<CheckupPrefs> loadCheckupPrefs(int profileId) async {
+  final raw = (await SharedPreferences.getInstance()).getString('checkups_$profileId');
+  return raw == null ? CheckupPrefs.defaults() : CheckupPrefs.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+}
+
+Future<void> saveCheckupPrefs(int profileId, CheckupPrefs p) async {
+  await (await SharedPreferences.getInstance()).setString('checkups_$profileId', jsonEncode(p.toJson()));
+  await MedNotify.rescheduleCheckups();
 }
 
 class SummaryTab extends StatelessWidget {
@@ -27,7 +44,8 @@ class SummaryTab extends StatelessWidget {
 
   Future<_SumData> _load() async {
     final db = AppDb.I;
-    return _SumData(await loadSeries(profile), await db.getDocuments(profile.id!), await db.getMeasurements(profile.id!));
+    return _SumData(await loadSeries(profile), await db.getDocuments(profile.id!), await db.getMeasurements(profile.id!),
+        await loadCheckupPrefs(profile.id!));
   }
 
   @override
@@ -37,7 +55,8 @@ class SummaryTab extends StatelessWidget {
       load: _load,
       builder: (context, d) {
         final insights = Insights.forSeries(d.series);
-        final stale = Insights.stale(d.series);
+        final checks = checkupStatus(
+            [for (final s in d.series) if (s.lastDate != null) (s.key, s.lastDate!)], d.checkups, DateTime.now());
         final measured = d.series.where((s) => s.lastResult != null).toList();
         final inRange = measured.where((s) => s.lastStatus == 0).length;
         final outRange = measured.where((s) => (s.lastStatus ?? 0) != 0).length;
@@ -131,16 +150,41 @@ class SummaryTab extends StatelessWidget {
               ]),
             ),
           ],
-          if (stale.isNotEmpty) ...[
-            const SectionTitle('Dawno niebadane'),
+          if (d.docs.isNotEmpty) ...[
+            SectionTitle('Badania okresowe',
+                trailing: TextButton(onPressed: () => _editCheckups(context, profile.id!, d.checkups), child: const Text('Ustaw'))),
             InfoCard(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                for (final s in stale)
+                if (checks.isEmpty) Text('Wybierz badania, o których przypominać.', style: TextStyle(color: cs.onSurfaceVariant)),
+                for (final c in checks)
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    padding: const EdgeInsets.symmetric(vertical: 3),
                     child: Row(children: [
-                      Expanded(child: Text(s.name)),
-                      Text('ostatnio ${fmtMonthYear(s.lastDate!)}', style: TextStyle(color: cs.onSurfaceVariant)),
+                      Icon(
+                        switch (c.state) {
+                          CheckupState.due => Icons.error_outline,
+                          CheckupState.soon => Icons.schedule,
+                          CheckupState.never => Icons.help_outline,
+                          CheckupState.ok => Icons.check_circle_outline,
+                        },
+                        size: 18,
+                        color: switch (c.state) {
+                          CheckupState.due => StatusColors.high(context),
+                          CheckupState.soon => StatusColors.warn(context),
+                          CheckupState.never => cs.onSurfaceVariant,
+                          CheckupState.ok => StatusColors.ok(context),
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(c.def.name)),
+                      Text(
+                        switch (c.state) {
+                          CheckupState.never => 'brak wyniku',
+                          CheckupState.due => 'zaległe (ostatnio ${fmtMonthYear(c.last!)})',
+                          _ => 'następne ${fmtMonthYear(c.next!)}',
+                        },
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
+                      ),
                     ]),
                   ),
               ]),
@@ -337,4 +381,43 @@ class SummaryTab extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// Wybór badań okresowych i odstępów (miesiące) dla osoby.
+Future<void> _editCheckups(BuildContext context, int pid, CheckupPrefs cur) async {
+  final on = {...cur.on};
+  final months = {...cur.months};
+  final ok = await showModalBottomSheet<bool>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, set) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text('Badania okresowe', style: Theme.of(ctx).textTheme.titleLarge),
+            const Text('Przypomnienie przyjdzie, gdy minie wybrany czas od ostatniego wyniku w Teczce.'),
+            const SizedBox(height: 8),
+            for (final d in checkupDefs)
+              Row(children: [
+                Checkbox(value: on.contains(d.id), onChanged: (v) => set(() => v == true ? on.add(d.id) : on.remove(d.id))),
+                Expanded(child: Text(d.name)),
+                DropdownButton<int>(
+                  value: months[d.id] ?? d.months,
+                  underline: const SizedBox(),
+                  items: [for (final m in const [3, 6, 12, 24, 36]) DropdownMenuItem(value: m, child: Text('co $m mies.'))],
+                  onChanged: on.contains(d.id) ? (v) => set(() => months[d.id] = v ?? d.months) : null,
+                ),
+              ]),
+            const SizedBox(height: 8),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Zapisz')),
+          ]),
+        ),
+      ),
+    ),
+  );
+  if (ok != true) return;
+  await saveCheckupPrefs(pid, CheckupPrefs(on, months));
+  AppDb.I.changed();
 }

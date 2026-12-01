@@ -41,6 +41,7 @@ class _StartupGateState extends State<StartupGate> {
       KoofrBackground.start(koofrCallback).ignore();
     } catch (_) {}
     MedNotify.reschedule().ignore();
+    MedNotify.rescheduleCheckups().ignore();
   }
 
   @override

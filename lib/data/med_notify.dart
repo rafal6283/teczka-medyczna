@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
 
+import '../analysis/checkups.dart';
 import 'db.dart';
 import 'meds.dart';
 
@@ -77,6 +81,55 @@ class MedNotify {
       }
     } catch (e) {
       debugPrint('Przypomnienia o lekach: $e');
+    }
+  }
+
+  static const _checkBase = 6000;
+  static const _checkDetails = NotificationDetails(
+    android: AndroidNotificationDetails('badania', 'Badania okresowe',
+        channelDescription: 'Przypomnienia o badaniach okresowych i zaleconych kontrolach'),
+    iOS: DarwinNotificationDetails(),
+  );
+
+  /// Przypomnienia o badaniach okresowych (zaległe – jutro o 10:00, pozostałe – w dniu terminu) i zaleconych
+  /// kontrolach z opisów lekarza (3 dni wcześniej).
+  static Future<void> rescheduleCheckups() async {
+    await init();
+    if (!_ready) return;
+    try {
+      for (var i = 0; i < 80; i++) {
+        await _p.cancel(_checkBase + i);
+      }
+      final prefsAll = await SharedPreferences.getInstance();
+      final profiles = await AppDb.I.getProfiles();
+      final now = DateTime.now();
+      var id = _checkBase;
+      tz.TZDateTime at(DateTime d) => tz.TZDateTime(tz.local, d.year, d.month, d.day, 10);
+      final tomorrow = at(now.add(const Duration(days: 1)));
+      for (final p in profiles) {
+        final who = profiles.length > 1 ? ' – ${p.name}' : '';
+        final raw = prefsAll.getString('checkups_${p.id}');
+        final prefs = raw == null ? CheckupPrefs.defaults() : CheckupPrefs.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+        final res = [for (final r in await AppDb.I.getResults(p.id!)) (r.key, r.date)];
+        for (final c in checkupStatus(res, prefs, now)) {
+          if (id >= _checkBase + 70 || c.next == null) continue;
+          final when = c.state == CheckupState.due ? tomorrow : at(c.next!);
+          await _p.zonedSchedule(id++, 'Czas na badanie: ${c.def.name}$who',
+              'Ostatnio ${c.last!.day.toString().padLeft(2, '0')}.${c.last!.month.toString().padLeft(2, '0')}.${c.last!.year}', when, _checkDetails,
+              androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle);
+        }
+        for (final d in await AppDb.I.getDocuments(p.id!)) {
+          final fu = d.followUp;
+          if (fu == null || id >= _checkBase + 80) continue;
+          final when = at(fu.subtract(const Duration(days: 3)));
+          if (when.isBefore(tz.TZDateTime.now(tz.local))) continue;
+          await _p.zonedSchedule(id++, 'Zalecona kontrola$who', '${d.title} – termin ${fu.day}.${fu.month}.${fu.year}', when,
+              _checkDetails,
+              androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle);
+        }
+      }
+    } catch (e) {
+      debugPrint('Przypomnienia o badaniach: $e');
     }
   }
 }
